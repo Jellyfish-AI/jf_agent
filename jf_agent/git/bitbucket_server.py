@@ -531,9 +531,10 @@ def _pull_requests_for_repo(
             break
 
         # A PR inside the window is unchanged since Jellyfish ingested it, so it
-        # costs no diff, activities or commits requests. The backend sets
-        # latest_pr_update_date_pulled to the newest updated_at in the upload, so
-        # the upload must hold a PR at least as new as each one skipped.
+        # costs no diff, activities or commits requests. The backend sets the head
+        # repo's latest_pr_update_date_pulled to the newest updated_at in the
+        # upload, so the upload must hold a PR from this repo at least as new as
+        # each one skipped.
         if (
             ingested_window
             and ingested_window[0] <= updated_at <= ingested_window[1]
@@ -736,7 +737,9 @@ def _pull_requests_for_repo(
             'merge_commit': None,
         }
 
-        if newest_yielded_update is None or updated_at > newest_yielded_update:
+        if pr['fromRef']['repository']['id'] == repo['id'] and (
+            newest_yielded_update is None or updated_at > newest_yielded_update
+        ):
             newest_yielded_update = updated_at
         yield standardized_pr
 

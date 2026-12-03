@@ -480,7 +480,13 @@ def already_ingested_pr_window(instance_info, repo_id):
     if not oldest_str or not newest_str:
         return None
 
-    oldest, newest = _parse_utc(oldest_str), _parse_utc(newest_str)
+    try:
+        oldest, newest = _parse_utc(oldest_str), _parse_utc(newest_str)
+    except ValueError:
+        # Not a repo-level API error, so it would escape the PR phase's guard and
+        # cost every repo queued behind this one. Enrich every PR instead.
+        logger.warning(f'Unparseable PR backfill bounds for repo {repo_id}, not skipping any PRs')
+        return None
     if not _parse_utc(instance_info['pull_from']) < oldest <= newest:
         return None
 
