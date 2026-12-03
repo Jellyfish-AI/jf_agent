@@ -1,12 +1,13 @@
 import json
 import unittest
+from datetime import datetime
 from unittest import TestCase
-from unittest.mock import MagicMock, PropertyMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import stashy.errors
 from requests.exceptions import RetryError
 
-from jf_agent.git import bitbucket_server
+from jf_agent.git import already_ingested_pr_window, bitbucket_server
 
 TEST_INPUT_FILE_PATH = f'tests/test_data/bitbucket_server/'
 
@@ -1028,6 +1029,201 @@ class TestBitbucketServerRepoRequestCount(TestCase):
             [b['name'] for b in result['branches']],
             [b['displayId'] for b in self.test_branches],
         )
+
+
+def _ms(iso):
+    """Bitbucket Server's updatedDate, in epoch milliseconds, for a UTC wall-clock time.
+
+    datetime_from_bitbucket_server_timestamp reads the timestamp in local time and
+    then labels it UTC. Encode in local time too, so the PR's updated_at is `iso`.
+    """
+    return int(datetime.fromisoformat(iso).timestamp() * 1000)
+
+
+class TestBitbucketServerBackfillSkipsIngestedPrs(TestCase):
+    """A backfill pages through every PR newer than its target month. The PRs that
+    Jellyfish already holds must cost no diff, activities or commits requests."""
+
+    PULL_FROM = '2024-01-01'
+    BACKPOPULATED_TO = '2025-01-01'
+    LATEST_PULLED = '2025-06-01T00:00:00+00:00'
+
+    def setUp(self):
+        self.template = _get_test_data('test_prs.json')[0]
+        self.repo = _get_test_data('test_repos.json')[0]
+
+    def _pr(self, pr_id, updated, head_repo_id=None):
+        pr = json.loads(json.dumps(self.template))
+        pr['id'] = pr_id
+        pr['updatedDate'] = _ms(updated)
+        if head_repo_id is not None:
+            pr['fromRef']['repository']['id'] = head_repo_id
+        return pr
+
+    def _instance_info(self, repo_entry, pull_from=PULL_FROM):
+        repos = {} if repo_entry is None else {str(self.repo['id']): repo_entry}
+        return {'pull_from': pull_from, 'repos_dict_v2': repos}
+
+    def _entry(self, backpopulated_to=BACKPOPULATED_TO, latest=LATEST_PULLED):
+        return {'prs_backpopulated_to': backpopulated_to, 'latest_pr_update_date_pulled': latest}
+
+    def _run(self, prs, instance_info):
+        """Run the PR phase; return the emitted PR ids and the api PR of each id."""
+        api_prs = {pr['id']: MagicMock() for pr in prs}
+        mock_api_repo = MagicMock()
+        mock_api_repo.pull_requests.all.return_value = prs
+        mock_api_repo.pull_requests.__getitem__.side_effect = lambda pr_id: api_prs[pr_id]
+        mock_client = MagicMock()
+        mock_client.projects = {'test_project_key': MagicMock()}
+        mock_client.projects['test_project_key'].repos = {'test_repo_name': mock_api_repo}
+
+        result = bitbucket_server.get_pull_requests(
+            mock_client,
+            [bitbucket_server.ApiRepo(mock_api_repo, self.repo)],
+            False,
+            instance_info,
+            False,
+            False,
+        )
+        return [pr['id'] for pr in result], api_prs
+
+    def _enriched_ids(self, api_prs):
+        """The ids of the PRs whose diff, activities and commits were each fetched once."""
+        enriched = []
+        for pr_id, api_pr in api_prs.items():
+            calls = (
+                api_pr.diff.call_count,
+                api_pr.activities.call_count,
+                api_pr.commits.call_count,
+            )
+            self.assertIn(calls, [(0, 0, 0), (1, 1, 1)], f'PR {pr_id} was partly enriched')
+            if calls == (1, 1, 1):
+                enriched.append(pr_id)
+        return enriched
+
+    def test_backfill_fetches_nothing_for_prs_inside_the_ingested_window(self):
+        prs = [
+            self._pr(1, '2025-07-01'),  # newer than the window
+            self._pr(2, '2025-06-01'),  # the window's newest bound
+            self._pr(3, '2025-03-01'),
+            self._pr(4, '2025-01-01'),  # the window's oldest bound
+            self._pr(5, '2024-06-01'),  # the month being backfilled
+            self._pr(6, '2023-06-01'),  # before pull_from
+        ]
+
+        with self.assertLogs(bitbucket_server.logger, level='DEBUG') as logs:
+            emitted, api_prs = self._run(prs, self._instance_info(self._entry()))
+
+        self.assertEqual(self._enriched_ids(api_prs), [1, 5])
+        self.assertEqual(emitted, [1, 5])
+        # Per-repo detail belongs in the log file, not on the runner's console.
+        self.assertIn(
+            ('DEBUG', True),
+            [
+                (r.levelname, 'Skipped 3 already ingested PRs' in r.getMessage())
+                for r in logs.records
+            ],
+        )
+        self.assertFalse(
+            any(
+                'already ingested' in r.getMessage() and r.levelname != 'DEBUG'
+                for r in logs.records
+            )
+        )
+
+    def test_backfill_with_no_newer_pr_still_sends_the_newest_ingested_pr(self):
+        # The backend overwrites the repo's latest_pr_update_date_pulled with the
+        # newest PR in the upload. Without one in-window PR, the watermark falls back
+        # to the backfilled month and the next nightly run re-fetches the window.
+        prs = [
+            self._pr(1, '2025-05-01'),
+            self._pr(2, '2025-03-01'),
+            self._pr(3, '2024-06-01'),
+        ]
+
+        emitted, api_prs = self._run(prs, self._instance_info(self._entry()))
+
+        self.assertEqual(self._enriched_ids(api_prs), [1, 3])
+        self.assertEqual(emitted, [1, 3])
+
+    def test_a_window_that_skips_nothing_logs_no_skip_count(self):
+        # The only in-window PR is the newest, so the watermark guard sends it and
+        # nothing is skipped. A "Skipped 0" line per repo would be noise.
+        prs = [
+            self._pr(1, '2025-05-01'),
+            self._pr(2, '2024-06-01'),
+        ]
+
+        with patch.object(bitbucket_server, 'logger') as mock_logger:
+            emitted, api_prs = self._run(prs, self._instance_info(self._entry()))
+
+        self.assertEqual(self._enriched_ids(api_prs), [1, 2])
+        self.assertEqual(emitted, [1, 2])
+        logged = [str(c) for c in mock_logger.method_calls]
+        self.assertFalse(any('already ingested' in line for line in logged), logged)
+
+    def test_a_newer_pr_from_a_fork_does_not_hold_this_repos_watermark(self):
+        # The backend keys the watermark by head repo, so a fork's PR sets the
+        # fork's watermark and not this repo's.
+        prs = [
+            self._pr(1, '2025-07-01', head_repo_id=999),
+            self._pr(2, '2025-05-01'),
+            self._pr(3, '2025-03-01'),
+            self._pr(4, '2024-06-01'),
+        ]
+
+        emitted, api_prs = self._run(prs, self._instance_info(self._entry()))
+
+        self.assertEqual(self._enriched_ids(api_prs), [1, 2, 4])
+        self.assertEqual(emitted, [1, 2, 4])
+
+    def test_every_pr_is_fetched_when_no_backfill_window_applies(self):
+        prs = [
+            self._pr(1, '2025-07-01'),
+            self._pr(2, '2025-05-01'),
+            self._pr(3, '2025-03-01'),
+            self._pr(4, '2024-06-01'),
+            self._pr(5, '2023-06-01'),
+        ]
+        cases = {
+            # A nightly run pulls from the watermark, so PR 3 sits on that bound.
+            'not backfilling': (
+                self._instance_info(
+                    self._entry(latest='2025-03-01T00:00:00+00:00'), pull_from='2025-02-01'
+                ),
+                [1, 2, 3],
+            ),
+            'no repos_dict_v2 entry': (self._instance_info(None), [1, 2, 3, 4]),
+            'null prs_backpopulated_to': (
+                self._instance_info(self._entry(backpopulated_to=None)),
+                [1, 2, 3, 4],
+            ),
+            'null latest_pr_update_date_pulled': (
+                self._instance_info(self._entry(latest=None)),
+                [1, 2, 3, 4],
+            ),
+            'unparseable bound': (
+                self._instance_info(self._entry(latest='not a date')),
+                [1, 2, 3, 4],
+            ),
+        }
+        for name, (instance_info, expected) in cases.items():
+            with self.subTest(case=name):
+                emitted, api_prs = self._run(prs, instance_info)
+
+                self.assertEqual(self._enriched_ids(api_prs), expected)
+                self.assertEqual(emitted, expected)
+
+    def test_an_unparseable_bound_logs_at_debug_only(self):
+        # The bounds come from Jellyfish, so the runner can do nothing about a bad
+        # one. It belongs in the log file, not on the console.
+        instance_info = self._instance_info(self._entry(latest='not a date'))
+
+        with self.assertLogs('jf_agent.git', level='DEBUG') as logs:
+            self.assertIsNone(already_ingested_pr_window(instance_info, self.repo['id']))
+
+        levels = [r.levelname for r in logs.records if 'Unparseable' in r.getMessage()]
+        self.assertEqual(levels, ['DEBUG'])
 
 
 if __name__ == "__main__":

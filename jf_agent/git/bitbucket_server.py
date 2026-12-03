@@ -13,7 +13,7 @@ from urllib3.exceptions import MaxRetryError
 
 from jf_agent import download_and_write_streaming, write_file
 from jf_agent.config_file_reader import GitConfig
-from jf_agent.git import pull_since_date_for_repo
+from jf_agent.git import already_ingested_pr_window, pull_since_date_for_repo
 from jf_agent.git.utils import get_matching_branches
 from jf_agent.name_redactor import NameRedactor, sanitize_text
 
@@ -513,6 +513,9 @@ def _pull_requests_for_repo(
         logger.info(f"Pulling pull requests starting at {pull_since} for repo {repo}")
 
     skipped_prs = 0
+    ingested_window = already_ingested_pr_window(server_git_instance_info, repo['id'])
+    already_ingested_prs = 0
+    newest_yielded_update = None
 
     for pr in tqdm(
         _pull_requests_or_skip(api_repo, repo),
@@ -526,6 +529,20 @@ def _pull_requests_for_repo(
         # if this is too old, we're done with this repo
         if pull_since and updated_at < pull_since:
             break
+
+        # A PR inside the window is unchanged since Jellyfish ingested it, so it
+        # costs no diff, activities or commits requests. The backend sets the head
+        # repo's latest_pr_update_date_pulled to the newest updated_at in the
+        # upload, so the upload must hold a PR from this repo at least as new as
+        # each one skipped.
+        if (
+            ingested_window
+            and ingested_window[0] <= updated_at <= ingested_window[1]
+            and newest_yielded_update is not None
+            and updated_at <= newest_yielded_update
+        ):
+            already_ingested_prs += 1
+            continue
 
         api_pr = api_repo.pull_requests[pr['id']]
 
@@ -720,7 +737,18 @@ def _pull_requests_for_repo(
             'merge_commit': None,
         }
 
+        if pr['fromRef']['repository']['id'] == repo['id'] and (
+            newest_yielded_update is None or updated_at > newest_yielded_update
+        ):
+            newest_yielded_update = updated_at
         yield standardized_pr
+
+    if ingested_window and already_ingested_prs:
+        # Per-repo detail for the log file, not the console.
+        logger.debug(
+            f'Skipped {already_ingested_prs} already ingested PRs in repo {repo["name"]} '
+            f'(updated {ingested_window[0].isoformat()} to {ingested_window[1].isoformat()})'
+        )
 
     if skipped_prs > 5:
         logger.warning(
