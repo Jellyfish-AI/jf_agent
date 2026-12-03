@@ -455,6 +455,38 @@ def pull_since_date_for_repo(
         return instance_pull_from_dt
 
 
+def _parse_utc(dt_str: str) -> datetime:
+    # prs_backpopulated_to arrives as a bare date and latest_pr_update_date_pulled
+    # with an offset, so a naive value is UTC.
+    dt = datetime.fromisoformat(dt_str)
+    return dt if dt.tzinfo else pytz.utc.localize(dt)
+
+
+def already_ingested_pr_window(instance_info, repo_id):
+    """Return the (oldest, newest) PR update dates that Jellyfish already holds for
+    a repo, or None when the PR crawl must enrich every PR it reaches.
+
+    A window applies only while the repo's PRs are backpopulated, that is when the
+    instance pull_from is before the repo's prs_backpopulated_to. It also needs
+    both prs_backpopulated_to and latest_pr_update_date_pulled. Both bounds are
+    inclusive.
+    """
+    instance_info_this_repo = instance_info['repos_dict_v2'].get(str(repo_id))
+    if not instance_info_this_repo:
+        return None
+
+    oldest_str = instance_info_this_repo.get('prs_backpopulated_to')
+    newest_str = instance_info_this_repo.get('latest_pr_update_date_pulled')
+    if not oldest_str or not newest_str:
+        return None
+
+    oldest, newest = _parse_utc(oldest_str), _parse_utc(newest_str)
+    if not _parse_utc(instance_info['pull_from']) < oldest <= newest:
+        return None
+
+    return oldest, newest
+
+
 def get_repos_from_git(git_connection, config: GitConfig):
     '''
     Gets git repositories for use in the `print_apparently_missing_git_repos` run mode
