@@ -743,7 +743,7 @@ def _pull_requests_for_repo(
             newest_yielded_update = updated_at
         yield standardized_pr
 
-    if ingested_window:
+    if ingested_window and already_ingested_prs:
         logger.info(
             f'Skipped {already_ingested_prs} already ingested PRs in repo {repo["name"]} '
             f'(updated {ingested_window[0].isoformat()} to {ingested_window[1].isoformat()})'

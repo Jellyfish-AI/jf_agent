@@ -2,7 +2,7 @@ import json
 import unittest
 from datetime import datetime
 from unittest import TestCase
-from unittest.mock import MagicMock, PropertyMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import stashy.errors
 from requests.exceptions import RetryError
@@ -1132,6 +1132,22 @@ class TestBitbucketServerBackfillSkipsIngestedPrs(TestCase):
 
         self.assertEqual(self._enriched_ids(api_prs), [1, 3])
         self.assertEqual(emitted, [1, 3])
+
+    def test_a_window_that_skips_nothing_logs_no_skip_count(self):
+        # The only in-window PR is the newest, so the watermark guard sends it and
+        # nothing is skipped. A "Skipped 0" line per repo would be noise.
+        prs = [
+            self._pr(1, '2025-05-01'),
+            self._pr(2, '2024-06-01'),
+        ]
+
+        with patch.object(bitbucket_server, 'logger') as mock_logger:
+            emitted, api_prs = self._run(prs, self._instance_info(self._entry()))
+
+        self.assertEqual(self._enriched_ids(api_prs), [1, 2])
+        self.assertEqual(emitted, [1, 2])
+        logged = [str(c) for c in mock_logger.method_calls]
+        self.assertFalse(any('already ingested' in line for line in logged), logged)
 
     def test_a_newer_pr_from_a_fork_does_not_hold_this_repos_watermark(self):
         # The backend keys the watermark by head repo, so a fork's PR sets the
