@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 import stashy.errors
 from requests.exceptions import RetryError
 
-from jf_agent.git import bitbucket_server
+from jf_agent.git import already_ingested_pr_window, bitbucket_server
 
 TEST_INPUT_FILE_PATH = f'tests/test_data/bitbucket_server/'
 
@@ -1111,12 +1111,25 @@ class TestBitbucketServerBackfillSkipsIngestedPrs(TestCase):
             self._pr(6, '2023-06-01'),  # before pull_from
         ]
 
-        with self.assertLogs(bitbucket_server.logger, level='INFO') as logs:
+        with self.assertLogs(bitbucket_server.logger, level='DEBUG') as logs:
             emitted, api_prs = self._run(prs, self._instance_info(self._entry()))
 
         self.assertEqual(self._enriched_ids(api_prs), [1, 5])
         self.assertEqual(emitted, [1, 5])
-        self.assertTrue(any('Skipped 3 already ingested PRs' in line for line in logs.output))
+        # Per-repo detail belongs in the log file, not on the runner's console.
+        self.assertIn(
+            ('DEBUG', True),
+            [
+                (r.levelname, 'Skipped 3 already ingested PRs' in r.getMessage())
+                for r in logs.records
+            ],
+        )
+        self.assertFalse(
+            any(
+                'already ingested' in r.getMessage() and r.levelname != 'DEBUG'
+                for r in logs.records
+            )
+        )
 
     def test_backfill_with_no_newer_pr_still_sends_the_newest_ingested_pr(self):
         # The backend overwrites the repo's latest_pr_update_date_pulled with the
@@ -1200,6 +1213,17 @@ class TestBitbucketServerBackfillSkipsIngestedPrs(TestCase):
 
                 self.assertEqual(self._enriched_ids(api_prs), expected)
                 self.assertEqual(emitted, expected)
+
+    def test_an_unparseable_bound_logs_at_debug_only(self):
+        # The bounds come from Jellyfish, so the runner can do nothing about a bad
+        # one. It belongs in the log file, not on the console.
+        instance_info = self._instance_info(self._entry(latest='not a date'))
+
+        with self.assertLogs('jf_agent.git', level='DEBUG') as logs:
+            self.assertIsNone(already_ingested_pr_window(instance_info, self.repo['id']))
+
+        levels = [r.levelname for r in logs.records if 'Unparseable' in r.getMessage()]
+        self.assertEqual(levels, ['DEBUG'])
 
 
 if __name__ == "__main__":
